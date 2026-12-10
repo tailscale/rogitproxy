@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -216,9 +217,8 @@ func (p *APIProxy) serveREST(w http.ResponseWriter, r *http.Request) {
 	rawQuery := r.URL.RawQuery
 
 	var (
-		org      string
-		repos    []string
-		repoPath string // "owner/repo" for /repos/ requests
+		scopes   []tokenScope // candidate token scopes, in preference order
+		repoPath string       // "owner/repo" for /repos/ requests
 	)
 	switch {
 	case len(segs) >= 3 && segs[0] == "repos":
@@ -237,7 +237,8 @@ func (p *APIProxy) serveREST(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		org, repos, repoPath = strings.ToLower(owner), []string{repo}, owner+"/"+repo
+		scopes = []tokenScope{{strings.ToLower(owner), []string{repo}}}
+		repoPath = owner + "/" + repo
 	case len(segs) == 2 && segs[0] == "search" && searchKinds[segs[1]]:
 		// Parse and re-encode the query so the q we scope the token by
 		// is exactly the q GitHub sees (no duplicate or ambiguous params).
@@ -251,7 +252,7 @@ func (p *APIProxy) serveREST(w http.ResponseWriter, r *http.Request) {
 			p.deny(w, r, whoStr, http.StatusBadRequest, "rogitproxy: "+err.Error())
 			return
 		}
-		org, repos, err = p.orgScope(who, owner)
+		scopes, err = p.orgScopes(who, owner)
 		if err != nil {
 			p.deny(w, r, whoStr, http.StatusForbidden, "rogitproxy: "+err.Error())
 			return
@@ -262,9 +263,8 @@ func (p *APIProxy) serveREST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tok, err := p.Token(r.Context(), org, repos)
+	tok, err := p.firstToken(r.Context(), scopes)
 	if err != nil {
-		p.logf("ghapi: token for %s %v: %v", org, repos, err)
 		apiError(w, http.StatusBadGateway, "rogitproxy: failed to get GitHub token")
 		return
 	}
@@ -324,14 +324,13 @@ func (p *APIProxy) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	if raw, ok := gq.Variables["owner"]; ok {
 		json.Unmarshal(raw, &owner)
 	}
-	org, repos, err := p.orgScope(who, strings.ToLower(owner))
+	scopes, err := p.orgScopes(who, strings.ToLower(owner))
 	if err != nil {
 		p.deny(w, r, whoStr, http.StatusForbidden, "rogitproxy: "+err.Error())
 		return
 	}
-	tok, err := p.Token(r.Context(), org, repos)
+	tok, err := p.firstToken(r.Context(), scopes)
 	if err != nil {
-		p.logf("ghapi: graphql token for %s: %v", org, err)
 		apiError(w, http.StatusBadGateway, "rogitproxy: failed to get GitHub token")
 		return
 	}
@@ -400,21 +399,32 @@ func searchOwner(q string) (string, error) {
 	return owner, nil
 }
 
-// orgScope returns the org and bare repo names that a request's token
-// should be scoped to when the request (a GraphQL query or a search)
-// doesn't name a single repo in its URL. The token covers all of the
-// caller's granted repos in one org: owner if non-empty (gh always
-// sets the "owner" GraphQL variable for repo queries), else the
-// caller's first granted org.
-func (p *APIProxy) orgScope(who *apitype.WhoIsResponse, owner string) (org string, repos []string, err error) {
+// tokenScope is an org and the bare repo names in it (or nil for the
+// whole installation) that an upstream token is scoped to.
+type tokenScope struct {
+	org   string
+	repos []string
+}
+
+// orgScopes returns the candidate token scopes, in preference order,
+// for a request (a GraphQL query or a search) that doesn't name a
+// single repo in its URL. Each candidate covers all of the caller's
+// granted repos in one org.
+//
+// If owner is non-empty (gh always sets the "owner" GraphQL variable
+// for repo queries), that org is the only candidate. Otherwise the
+// request doesn't target any particular repo (e.g. gh's GraphQL
+// feature detection queries), so every granted org is a candidate,
+// with the orgs where the caller has the most grants first.
+func (p *APIProxy) orgScopes(who *apitype.WhoIsResponse, owner string) ([]tokenScope, error) {
 	if !p.RequireGrants {
 		if owner == "" {
-			return "", nil, errors.New(`request must name an owner (GraphQL "owner" variable or search repo:/org:/user: qualifier)`)
+			return nil, errors.New(`request must name an owner (GraphQL "owner" variable or search repo:/org:/user: qualifier)`)
 		}
-		return owner, nil, nil
+		return []tokenScope{{org: owner}}, nil
 	}
 	if who == nil {
-		return "", nil, errors.New("unable to identify peer")
+		return nil, errors.New("unable to identify peer")
 	}
 	byOrg := map[string][]string{}
 	for _, full := range grantedRepos(who, AccessPull) {
@@ -424,20 +434,39 @@ func (p *APIProxy) orgScope(who *apitype.WhoIsResponse, owner string) (org strin
 		}
 	}
 	if len(byOrg) == 0 {
-		return "", nil, errors.New("no repo grants")
+		return nil, errors.New("no repo grants")
 	}
-	if owner == "" {
-		orgs := make([]string, 0, len(byOrg))
-		for o := range byOrg {
-			orgs = append(orgs, o)
+	if owner != "" {
+		if len(byOrg[owner]) == 0 {
+			return nil, fmt.Errorf("no repo grants in org %q", owner)
 		}
-		slices.Sort(orgs)
-		owner = orgs[0]
+		return []tokenScope{{owner, byOrg[owner]}}, nil
 	}
-	if len(byOrg[owner]) == 0 {
-		return "", nil, fmt.Errorf("no repo grants in org %q", owner)
+	scopes := make([]tokenScope, 0, len(byOrg))
+	for o, repos := range byOrg {
+		scopes = append(scopes, tokenScope{o, repos})
 	}
-	return owner, byOrg[owner], nil
+	slices.SortFunc(scopes, func(a, b tokenScope) int {
+		return cmp.Or(cmp.Compare(len(b.repos), len(a.repos)), cmp.Compare(a.org, b.org))
+	})
+	return scopes, nil
+}
+
+// firstToken returns an upstream token for the first of scopes that
+// one can be minted for. Later scopes are only tried if earlier ones
+// fail, such as when an org's App installation hasn't accepted the
+// App's current permissions.
+func (p *APIProxy) firstToken(ctx context.Context, scopes []tokenScope) (string, error) {
+	var errs []error
+	for _, s := range scopes {
+		tok, err := p.Token(ctx, s.org, s.repos)
+		if err == nil {
+			return tok, nil
+		}
+		p.logf("ghapi: token for %s %v: %v", s.org, s.repos, err)
+		errs = append(errs, err)
+	}
+	return "", errors.Join(errs...)
 }
 
 // checkReadOnlyGraphQL returns an error if the GraphQL document q

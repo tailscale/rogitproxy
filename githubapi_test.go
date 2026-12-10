@@ -33,6 +33,7 @@ type apiTestEnv struct {
 	blob     *httptest.Server // redirect target, like Actions log storage
 
 	mu         sync.Mutex
+	failOrgs   map[string]bool // orgs whose token requests fail
 	tokenCalls []tokenCall
 	upReqs     []*http.Request // requests seen by upstream
 	blobReqs   []*http.Request // requests seen by blob
@@ -81,6 +82,9 @@ func newAPITestEnv(t *testing.T, who *apitype.WhoIsResponse) *apiTestEnv {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			e.tokenCalls = append(e.tokenCalls, tokenCall{org, slices.Clone(repos)})
+			if e.failOrgs[org] {
+				return "", fmt.Errorf("installation for %s lacks permissions", org)
+			}
 			return "scoped-token", nil
 		},
 		Logf: t.Logf,
@@ -295,10 +299,10 @@ func TestAPIProxyGraphQL(t *testing.T) {
 			wantToken: &tokenCall{"other", []string{"thing"}},
 		},
 		{
-			name:      "query without owner uses first granted org",
+			name:      "query without owner uses org with most grants",
 			body:      graphQLBody(`query { Issue: __type(name: "Issue") { fields { name } } }`, nil),
 			want:      200,
-			wantToken: &tokenCall{"other", []string{"thing"}},
+			wantToken: &tokenCall{"tailscale", []string{"corp", "tailscale"}},
 		},
 		{
 			name: "query for ungranted org",
@@ -460,10 +464,10 @@ func TestAPIProxySearch(t *testing.T) {
 			wantToken: &tokenCall{"tailscale", []string{"corp", "tailscale"}},
 		},
 		{
-			name:      "no qualifier uses first granted org",
+			name:      "no qualifier uses org with most grants",
 			path:      "/api/v3/search/repositories?q=foo",
 			want:      200,
-			wantToken: &tokenCall{"other", []string{"thing"}},
+			wantToken: &tokenCall{"tailscale", []string{"corp", "tailscale"}},
 		},
 		{
 			name: "multiple orgs",
@@ -511,6 +515,41 @@ func TestAPIProxySearch(t *testing.T) {
 				t.Errorf("upstream query = %q; want %q", e.upReqs[0].URL.RawQuery, tt.wantQuery)
 			}
 		})
+	}
+}
+
+func TestAPIProxyOwnerlessFallback(t *testing.T) {
+	ownerless := graphQLBody(`query { Issue: __type(name: "Issue") { fields { name } } }`, nil)
+	withOwner := graphQLBody(`query($owner: String!) { viewer { login } }`, map[string]any{"owner": "tailscale"})
+
+	// If the preferred org's token fails (e.g. its installation hasn't
+	// accepted new permissions), owner-less requests use the next org.
+	e := newAPITestEnv(t, corpWho())
+	e.failOrgs = map[string]bool{"tailscale": true}
+	res, body := e.do(t, "POST", "/api/graphql", ownerless)
+	if res.StatusCode != 200 {
+		t.Fatalf("owner-less status = %d; body: %s", res.StatusCode, body)
+	}
+	want := []tokenCall{{"tailscale", []string{"corp", "tailscale"}}, {"other", []string{"thing"}}}
+	if !slices.EqualFunc(e.tokenCalls, want, tokenCallEqual) {
+		t.Errorf("token calls = %v; want %v", e.tokenCalls, want)
+	}
+
+	// But a request naming that org doesn't fall back to another org.
+	e.tokenCalls = nil
+	res, _ = e.do(t, "POST", "/api/graphql", withOwner)
+	if res.StatusCode != 502 {
+		t.Errorf("explicit owner status = %d; want 502", res.StatusCode)
+	}
+	if len(e.tokenCalls) != 1 {
+		t.Errorf("explicit owner token calls = %v; want 1", e.tokenCalls)
+	}
+
+	// If every org fails, the request fails.
+	e.failOrgs["other"] = true
+	res, _ = e.do(t, "POST", "/api/graphql", ownerless)
+	if res.StatusCode != 502 {
+		t.Errorf("all-failing status = %d; want 502", res.StatusCode)
 	}
 }
 

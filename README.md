@@ -90,8 +90,11 @@ Safety is layered:
   searches spanning multiple orgs are rejected.
 * GraphQL: only `query` operations; mutations and subscriptions are rejected.
   The token's org is taken from the `owner` variable if present.
-* With no qualifier or `owner` variable, search and GraphQL use the caller's
-  first granted org.
+* With no qualifier or `owner` variable, search and GraphQL use the granted
+  org where the caller has the most repo grants, falling back to their other
+  granted orgs if that org's token can't be minted.
+* Search and GraphQL tokens omit granted repos the App installation can't
+  access (e.g. renamed repos), which rogitproxy logs.
 * API responses set `X-Content-Type-Options: nosniff` and a restrictive
   `Content-Security-Policy`.
 * Client `Authorization` and `Cookie` headers are dropped. Redirects (e.g.
