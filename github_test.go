@@ -50,42 +50,69 @@ func TestScopedToken(t *testing.T) {
 
 	var (
 		mu       sync.Mutex
-		mints    int
+		mints    int // scoped token mints
+		listings int // installation repo listings
 		lastBody map[string]any
 		lifetime = time.Hour
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/app/installations/42/access_tokens" {
-			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 404)
-			return
-		}
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-			http.Error(w, "missing app JWT", 401)
-			return
-		}
 		mu.Lock()
 		defer mu.Unlock()
-		mints++
-		lastBody = nil
-		json.NewDecoder(r.Body).Decode(&lastBody)
-		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]any{
-			"token":      fmt.Sprintf("tok-%d", mints),
-			"expires_at": time.Now().Add(lifetime).UTC().Format(time.RFC3339),
-		})
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/app/installations/42/access_tokens":
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+				http.Error(w, "missing app JWT", 401)
+				return
+			}
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			if body["permissions"] == nil {
+				// ghinstallation's own unscoped installation token,
+				// used to list the installation's repos.
+				w.WriteHeader(http.StatusCreated)
+				json.NewEncoder(w).Encode(map[string]any{
+					"token":      "inst-tok",
+					"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				})
+				return
+			}
+			mints++
+			lastBody = body
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{
+				"token":      fmt.Sprintf("tok-%d", mints),
+				"expires_at": time.Now().Add(lifetime).UTC().Format(time.RFC3339),
+			})
+		case r.Method == "GET" && r.URL.Path == "/installation/repositories":
+			if r.Header.Get("Authorization") != "token inst-tok" {
+				http.Error(w, "missing installation token", 401)
+				return
+			}
+			listings++
+			json.NewEncoder(w).Encode(map[string]any{
+				"repositories": []map[string]string{{"name": "corp"}, {"name": "Tailscale"}, {"name": "other"}},
+			})
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 404)
+		}
 	}))
 	defer ts.Close()
 
+	appsTr := ghinstallation.NewAppsTransportFromPrivateKey(http.DefaultTransport, 1, key)
+	appsTr.BaseURL = ts.URL
 	mt := &multiOrgTransport{
-		appsTr:  ghinstallation.NewAppsTransportFromPrivateKey(http.DefaultTransport, 1, key),
+		appsTr:  appsTr,
 		apiBase: ts.URL,
-		orgTr:   make(map[string]*ghinstallation.Transport),
+		orgTr:   map[string]*ghinstallation.Transport{"tailscale": ghinstallation.NewFromAppsTransport(appsTr, 42)},
 		orgID:   map[string]int64{"tailscale": 42},
 		scoped:  make(map[string]*scopedTok),
+		repos:   make(map[string]*installRepos),
 	}
 	ctx := context.Background()
 
-	tok, err := mt.scopedToken(ctx, "tailscale", []string{"Corp", "tailscale"})
+	// Granted repos the installation can't access ("stale") are
+	// dropped, since GitHub would reject the whole token request.
+	tok, err := mt.scopedToken(ctx, "tailscale", []string{"Corp", "tailscale", "stale"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +150,17 @@ func TestScopedToken(t *testing.T) {
 	}
 	if mints != 3 {
 		t.Errorf("mints = %d; want 3", mints)
+	}
+
+	// If no requested repos are accessible, fail without minting.
+	if tok, err := mt.scopedToken(ctx, "tailscale", []string{"stale", "gone"}); err == nil {
+		t.Errorf("inaccessible repos: got token %q; want error", tok)
+	}
+	if mints != 3 {
+		t.Errorf("mints = %d after inaccessible request; want 3", mints)
+	}
+	if listings != 1 {
+		t.Errorf("installation repo listings = %d; want 1 (cached)", listings)
 	}
 }
 

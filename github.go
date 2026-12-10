@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,6 +60,7 @@ func GitHubAppTransport(ctx context.Context, setecURL string, setecDo func(*http
 		orgTr:  make(map[string]*ghinstallation.Transport),
 		orgID:  make(map[string]int64),
 		scoped: make(map[string]*scopedTok),
+		repos:  make(map[string]*installRepos),
 	}
 
 	return mt, nil
@@ -77,6 +79,7 @@ type multiOrgTransport struct {
 	orgTr  map[string]*ghinstallation.Transport // lowercase org -> transport
 	orgID  map[string]int64                     // lowercase org -> installation ID
 	scoped map[string]*scopedTok                // scopedKey -> read-only scoped token
+	repos  map[string]*installRepos             // lowercase org -> repos accessible to its installation
 }
 
 func (t *multiOrgTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -207,6 +210,29 @@ func (t *multiOrgTransport) scopedToken(ctx context.Context, org string, repos [
 		return "", err
 	}
 	repos = normalizeRepoNames(repos)
+	var dropped []string
+	if len(repos) > 1 {
+		// GitHub rejects the whole token request if any named repo
+		// isn't accessible to the installation, so a single stale or
+		// mistyped grant would otherwise break every multi-repo
+		// (search and GraphQL) request for its holders.
+		ok, err := t.installationRepos(ctx, org)
+		if err != nil {
+			return "", err
+		}
+		var kept []string
+		for _, r := range repos {
+			if ok[r] {
+				kept = append(kept, r)
+			} else {
+				dropped = append(dropped, r)
+			}
+		}
+		if len(kept) == 0 {
+			return "", fmt.Errorf("none of the requested repos in org %q are accessible to the GitHub App installation", org)
+		}
+		repos = kept
+	}
 	key := scopedKey(installID, repos)
 
 	t.mu.Lock()
@@ -222,12 +248,82 @@ func (t *multiOrgTransport) scopedToken(ctx context.Context, org string, repos [
 	if st.token != "" && time.Until(st.expires) > scopedTokenRefreshWindow {
 		return st.token, nil
 	}
+	if len(dropped) > 0 {
+		log.Printf("ghapi: scoped token for %s omits granted repos not accessible to the GitHub App installation: %v", org, dropped)
+	}
 	tok, expires, err := t.mintScopedToken(ctx, installID, repos)
 	if err != nil {
 		return "", err
 	}
 	st.token, st.expires = tok, expires
 	return tok, nil
+}
+
+// installationReposTTL is how long the list of repos accessible to an
+// installation is cached.
+const installationReposTTL = 10 * time.Minute
+
+// installRepos is a cached set of the repos an installation can access.
+type installRepos struct {
+	names   map[string]bool // lowercase bare repo names
+	fetched time.Time
+}
+
+// installationRepos returns the set of lowercase bare repo names that
+// the GitHub App installation for org can access. It's cached for
+// installationReposTTL.
+func (t *multiOrgTransport) installationRepos(ctx context.Context, org string) (map[string]bool, error) {
+	t.mu.RLock()
+	ir, ok := t.repos[org]
+	t.mu.RUnlock()
+	if ok && time.Since(ir.fetched) < installationReposTTL {
+		return ir.names, nil
+	}
+
+	itr, err := t.transportForOrg(ctx, org)
+	if err != nil {
+		return nil, err
+	}
+	apiBase := cmp.Or(t.apiBase, "https://api.github.com")
+	names := map[string]bool{}
+	const perPage = 100
+	for page := 1; ; page++ {
+		url := fmt.Sprintf("%s/installation/repositories?per_page=%d&page=%d", apiBase, perPage, page)
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := itr.RoundTrip(req)
+		if err != nil {
+			return nil, fmt.Errorf("listing installation repos for %q: %w", org, err)
+		}
+		var res struct {
+			Repositories []struct {
+				Name string `json:"name"`
+			} `json:"repositories"`
+		}
+		if resp.StatusCode != 200 {
+			resp.Body.Close()
+			return nil, fmt.Errorf("listing installation repos for %q: HTTP %d", org, resp.StatusCode)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&res)
+		resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("decoding installation repos for %q: %w", org, err)
+		}
+		for _, r := range res.Repositories {
+			names[strings.ToLower(r.Name)] = true
+		}
+		if len(res.Repositories) < perPage {
+			break
+		}
+	}
+
+	t.mu.Lock()
+	t.repos[org] = &installRepos{names: names, fetched: time.Now()}
+	t.mu.Unlock()
+	return names, nil
 }
 
 // mintScopedToken creates a new read-only installation token for

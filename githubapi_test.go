@@ -65,7 +65,8 @@ func newAPITestEnv(t *testing.T, who *apitype.WhoIsResponse) *apiTestEnv {
 			http.Redirect(w, r, e.blob.URL+"/signed?sig=abc", http.StatusFound)
 		default:
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/tailscale/corp/pulls?page=2>; rel="next"`, base))
+			// GitHub paginates repo resources by numeric repo ID.
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repositories/177498194/pulls?page=2>; rel="next"`, base))
 			w.Header().Set("X-RateLimit-Remaining", "4999")
 			w.Header().Set("Set-Cookie", "secret=1")
 			fmt.Fprintf(w, `{"url":"%s/repos/tailscale/corp/pulls/1","html_url":"https://github.com/tailscale/corp/pull/1","path":%q,"query":%q}`,

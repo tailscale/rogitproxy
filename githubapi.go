@@ -216,8 +216,9 @@ func (p *APIProxy) serveREST(w http.ResponseWriter, r *http.Request) {
 	rawQuery := r.URL.RawQuery
 
 	var (
-		org   string
-		repos []string
+		org      string
+		repos    []string
+		repoPath string // "owner/repo" for /repos/ requests
 	)
 	switch {
 	case len(segs) >= 3 && segs[0] == "repos":
@@ -236,7 +237,7 @@ func (p *APIProxy) serveREST(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		org, repos = strings.ToLower(owner), []string{repo}
+		org, repos, repoPath = strings.ToLower(owner), []string{repo}, owner+"/"+repo
 	case len(segs) == 2 && segs[0] == "search" && searchKinds[segs[1]]:
 		// Parse and re-encode the query so the q we scope the token by
 		// is exactly the q GitHub sees (no duplicate or ambiguous params).
@@ -279,7 +280,7 @@ func (p *APIProxy) serveREST(w http.ResponseWriter, r *http.Request) {
 	}
 	copyHeaders(req.Header, r.Header, forwardRequestHeaders)
 	req.Header.Set("Authorization", "Bearer "+tok)
-	p.forward(w, r, req, whoStr)
+	p.forward(w, r, req, whoStr, repoPath)
 }
 
 // serveGraphQL proxies GraphQL queries (but not mutations or
@@ -343,7 +344,7 @@ func (p *APIProxy) serveGraphQL(w http.ResponseWriter, r *http.Request) {
 	copyHeaders(req.Header, r.Header, forwardRequestHeaders)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tok)
-	p.forward(w, r, req, whoStr)
+	p.forward(w, r, req, whoStr, "")
 }
 
 // graphQLRequest is a GraphQL request body.
@@ -507,10 +508,19 @@ func copyHeaders(dst, src http.Header, keys []string) {
 	}
 }
 
+// repositoriesIDRx matches the "/repositories/{id}/" form of repo URLs
+// that GitHub uses in pagination Link headers.
+var repositoriesIDRx = regexp.MustCompile(`/repositories/[0-9]+/`)
+
 // forward sends req upstream and writes the response to w, rewriting
 // upstream API URLs in the Link header and JSON bodies to point back
 // at this proxy.
-func (p *APIProxy) forward(w http.ResponseWriter, r *http.Request, req *http.Request, whoStr string) {
+//
+// If repoPath ("owner/repo") is non-empty, the request was for that
+// repo, and "/repositories/{id}/" pagination links (which this proxy
+// can't authorize without an ID lookup) are rewritten to the
+// equivalent "/repos/{owner}/{repo}/" form.
+func (p *APIProxy) forward(w http.ResponseWriter, r *http.Request, req *http.Request, whoStr, repoPath string) {
 	resp, err := p.httpClient().Do(req)
 	if err != nil {
 		p.logf("ghapi: %s %s by %s: %v", r.Method, r.URL.Path, whoStr, err)
@@ -533,7 +543,11 @@ func (p *APIProxy) forward(w http.ResponseWriter, r *http.Request, req *http.Req
 		}
 	}
 	if link := w.Header().Get("Link"); link != "" {
-		w.Header().Set("Link", rw.Replace(link))
+		link = rw.Replace(link)
+		if repoPath != "" {
+			link = repositoriesIDRx.ReplaceAllLiteralString(link, "/repos/"+repoPath+"/")
+		}
+		w.Header().Set("Link", link)
 	}
 
 	if !isJSON(resp.Header.Get("Content-Type")) || r.Method == "HEAD" {
