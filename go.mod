@@ -3,8 +3,7 @@ module github.com/tailscale/rogitproxy
 go 1.27.4
 
 require (
-	github.com/bradleyfalzon/ghinstallation/v2 v2.18.0
-	github.com/google/go-github/v84 v84.0.0
+	github.com/bradleyfalzon/ghinstallation/v2 v2.19.0
 	github.com/tailscale/setec v0.0.0-20260824224040-f8d7a936837c
 	github.com/vektah/gqlparser/v2 v2.5.64
 	golang.org/x/crypto v0.58.0
@@ -26,6 +25,7 @@ require (
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
+	github.com/google/go-github/v88 v88.0.0 // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
 	github.com/hdevalence/ed25519consensus v0.2.0 // indirect
 	github.com/huin/goupnp v1.3.0 // indirect

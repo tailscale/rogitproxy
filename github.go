@@ -4,10 +4,14 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,7 +21,6 @@ import (
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	"github.com/google/go-github/v84/github"
 	"github.com/tailscale/setec/client/setec"
 )
 
@@ -55,7 +58,7 @@ func GitHubAppTransport(ctx context.Context, setecURL string, setecDo func(*http
 		appsTr: appsTr,
 		orgTr:  make(map[string]*ghinstallation.Transport),
 		orgID:  make(map[string]int64),
-		scoped: make(map[string]*ghinstallation.Transport),
+		scoped: make(map[string]*scopedTok),
 	}
 
 	return mt, nil
@@ -66,13 +69,14 @@ func GitHubAppTransport(ctx context.Context, setecURL string, setecDo func(*http
 // in the request URL path. It caches per-org installation transports
 // and lazily discovers new ones on cache miss.
 type multiOrgTransport struct {
-	base   http.RoundTripper
-	appsTr *ghinstallation.AppsTransport
+	base    http.RoundTripper
+	appsTr  *ghinstallation.AppsTransport
+	apiBase string // optional; GitHub API base URL for minting scoped tokens (default "https://api.github.com")
 
 	mu     sync.RWMutex
 	orgTr  map[string]*ghinstallation.Transport // lowercase org -> transport
 	orgID  map[string]int64                     // lowercase org -> installation ID
-	scoped map[string]*ghinstallation.Transport // scopedKey -> read-only scoped transport
+	scoped map[string]*scopedTok                // scopedKey -> read-only scoped token
 }
 
 func (t *multiOrgTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -163,17 +167,25 @@ func (t *multiOrgTransport) installationIDForOrg(ctx context.Context, org string
 //
 // The GitHub App itself must have been granted at least these
 // permissions, or token creation fails.
-func apiReadPermissions() *github.InstallationPermissions {
-	read := github.Ptr("read")
-	return &github.InstallationPermissions{
-		Actions:      read,
-		Checks:       read,
-		Contents:     read,
-		Issues:       read,
-		Metadata:     read,
-		PullRequests: read,
-		Statuses:     read,
-	}
+var apiReadPermissions = map[string]string{
+	"actions":       "read",
+	"checks":        "read",
+	"contents":      "read",
+	"issues":        "read",
+	"metadata":      "read",
+	"pull_requests": "read",
+	"statuses":      "read",
+}
+
+// scopedTokenRefreshWindow is how long before expiry a cached scoped
+// token is replaced. Installation tokens live for one hour.
+const scopedTokenRefreshWindow = 5 * time.Minute
+
+// scopedTok is a cached downscoped installation token.
+type scopedTok struct {
+	mu      sync.Mutex // held while minting, so each key mints at most once at a time
+	token   string
+	expires time.Time
 }
 
 // scopedToken returns a GitHub App installation token for the given
@@ -181,8 +193,14 @@ func apiReadPermissions() *github.InstallationPermissions {
 // apiReadPermissions) and, if repos is non-empty, can only access the
 // named repos (bare repo names without the org prefix).
 //
-// Tokens are cached and refreshed by ghinstallation per distinct
-// (installation, repo set) pair.
+// Tokens are cached per distinct (installation, repo set) pair until
+// shortly before they expire.
+//
+// It mints tokens with the GitHub API directly rather than via
+// ghinstallation's InstallationTokenOptions, as that field's type
+// comes from whichever go-github major version the ghinstallation
+// selected by the main module uses, which this package can't control
+// when built as a dependency.
 func (t *multiOrgTransport) scopedToken(ctx context.Context, org string, repos []string) (string, error) {
 	installID, err := t.installationIDForOrg(ctx, org)
 	if err != nil {
@@ -191,24 +209,65 @@ func (t *multiOrgTransport) scopedToken(ctx context.Context, org string, repos [
 	repos = normalizeRepoNames(repos)
 	key := scopedKey(installID, repos)
 
-	t.mu.RLock()
-	itr, ok := t.scoped[key]
-	t.mu.RUnlock()
+	t.mu.Lock()
+	st, ok := t.scoped[key]
 	if !ok {
-		itr = ghinstallation.NewFromAppsTransport(t.appsTr, installID)
-		itr.InstallationTokenOptions = &github.InstallationTokenOptions{
-			Repositories: repos,
-			Permissions:  apiReadPermissions(),
-		}
-		t.mu.Lock()
-		if existing, ok := t.scoped[key]; ok {
-			itr = existing
-		} else {
-			t.scoped[key] = itr
-		}
-		t.mu.Unlock()
+		st = new(scopedTok)
+		t.scoped[key] = st
 	}
-	return itr.Token(ctx)
+	t.mu.Unlock()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.token != "" && time.Until(st.expires) > scopedTokenRefreshWindow {
+		return st.token, nil
+	}
+	tok, expires, err := t.mintScopedToken(ctx, installID, repos)
+	if err != nil {
+		return "", err
+	}
+	st.token, st.expires = tok, expires
+	return tok, nil
+}
+
+// mintScopedToken creates a new read-only installation token for
+// installID, restricted to repos if non-empty, using the App JWT.
+func (t *multiOrgTransport) mintScopedToken(ctx context.Context, installID int64, repos []string) (token string, expires time.Time, err error) {
+	body, err := json.Marshal(struct {
+		Repositories []string          `json:"repositories,omitempty"`
+		Permissions  map[string]string `json:"permissions"`
+	}{repos, apiReadPermissions})
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	apiBase := cmp.Or(t.apiBase, "https://api.github.com")
+	url := fmt.Sprintf("%s/app/installations/%d/access_tokens", apiBase, installID)
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := t.appsTr.RoundTrip(req)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("creating scoped token: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", time.Time{}, fmt.Errorf("creating scoped token for installation %d: HTTP %d: %s", installID, resp.StatusCode, msg)
+	}
+	var res struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return "", time.Time{}, fmt.Errorf("decoding scoped token response: %w", err)
+	}
+	if res.Token == "" {
+		return "", time.Time{}, errors.New("empty scoped token in response")
+	}
+	return res.Token, res.ExpiresAt, nil
 }
 
 // normalizeRepoNames returns a sorted, deduplicated, lowercased copy

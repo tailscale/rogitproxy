@@ -3,7 +3,22 @@
 
 package main
 
-import "testing"
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bradleyfalzon/ghinstallation/v2"
+)
 
 func TestOrgFromPath(t *testing.T) {
 	tests := []struct {
@@ -24,6 +39,90 @@ func TestOrgFromPath(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("orgFromPath(%q) = %q, want %q", tt.path, got, tt.want)
 		}
+	}
+}
+
+func TestScopedToken(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu       sync.Mutex
+		mints    int
+		lastBody map[string]any
+		lifetime = time.Hour
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/app/installations/42/access_tokens" {
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 404)
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			http.Error(w, "missing app JWT", 401)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		mints++
+		lastBody = nil
+		json.NewDecoder(r.Body).Decode(&lastBody)
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]any{
+			"token":      fmt.Sprintf("tok-%d", mints),
+			"expires_at": time.Now().Add(lifetime).UTC().Format(time.RFC3339),
+		})
+	}))
+	defer ts.Close()
+
+	mt := &multiOrgTransport{
+		appsTr:  ghinstallation.NewAppsTransportFromPrivateKey(http.DefaultTransport, 1, key),
+		apiBase: ts.URL,
+		orgTr:   make(map[string]*ghinstallation.Transport),
+		orgID:   map[string]int64{"tailscale": 42},
+		scoped:  make(map[string]*scopedTok),
+	}
+	ctx := context.Background()
+
+	tok, err := mt.scopedToken(ctx, "tailscale", []string{"Corp", "tailscale"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok != "tok-1" {
+		t.Errorf("token = %q; want tok-1", tok)
+	}
+	wantBody := map[string]any{
+		"repositories": []any{"corp", "tailscale"},
+		"permissions": map[string]any{
+			"actions": "read", "checks": "read", "contents": "read", "issues": "read",
+			"metadata": "read", "pull_requests": "read", "statuses": "read",
+		},
+	}
+	if !reflect.DeepEqual(lastBody, wantBody) {
+		t.Errorf("request body = %v; want %v", lastBody, wantBody)
+	}
+
+	// The same repo set, in any order or case, is served from cache.
+	if tok, err := mt.scopedToken(ctx, "tailscale", []string{"tailscale", "corp"}); err != nil || tok != "tok-1" {
+		t.Errorf("cached token = %q, %v; want tok-1", tok, err)
+	}
+
+	// An unscoped request mints a separate token with no repositories key.
+	lifetime = time.Minute // inside the refresh window
+	if tok, err := mt.scopedToken(ctx, "tailscale", nil); err != nil || tok != "tok-2" {
+		t.Errorf("unscoped token = %q, %v; want tok-2", tok, err)
+	}
+	if _, ok := lastBody["repositories"]; ok {
+		t.Errorf("unscoped request body has repositories: %v", lastBody)
+	}
+
+	// A token close to expiry is replaced.
+	if tok, err := mt.scopedToken(ctx, "tailscale", nil); err != nil || tok != "tok-3" {
+		t.Errorf("refreshed token = %q, %v; want tok-3", tok, err)
+	}
+	if mints != 3 {
+		t.Errorf("mints = %d; want 3", mints)
 	}
 }
 
