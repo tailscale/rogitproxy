@@ -104,7 +104,7 @@ func TestScopedToken(t *testing.T) {
 		appsTr:  appsTr,
 		apiBase: ts.URL,
 		orgTr:   map[string]*ghinstallation.Transport{"tailscale": ghinstallation.NewFromAppsTransport(appsTr, 42)},
-		orgID:   map[string]int64{"tailscale": 42},
+		orgInst: map[string]orgInstall{"tailscale": {id: 42}},
 		scoped:  make(map[string]*scopedTok),
 		repos:   make(map[string]*installRepos),
 	}
@@ -123,7 +123,7 @@ func TestScopedToken(t *testing.T) {
 		"repositories": []any{"corp", "tailscale"},
 		"permissions": map[string]any{
 			"actions": "read", "checks": "read", "contents": "read", "issues": "read",
-			"metadata": "read", "pull_requests": "read", "statuses": "read",
+			"members": "read", "metadata": "read", "pull_requests": "read", "statuses": "read",
 		},
 	}
 	if !reflect.DeepEqual(lastBody, wantBody) {
@@ -172,5 +172,233 @@ func TestScopedKey(t *testing.T) {
 	}
 	if got := scopedKey(42, normalizeRepoNames(nil)); got != "42:" {
 		t.Errorf("unscoped key = %q; want %q", got, "42:")
+	}
+}
+
+func TestScopedPermissions(t *testing.T) {
+	tests := []struct {
+		name    string
+		granted map[string]string
+		want    map[string]string
+		wantErr bool
+	}{
+		{
+			name:    "nil granted falls back to all apiReadPermissions",
+			granted: nil,
+			want:    apiReadPermissions,
+		},
+		{
+			name: "includes members read when granted",
+			granted: map[string]string{
+				"contents": "read",
+				"members":  "read",
+				"metadata": "read",
+			},
+			want: map[string]string{
+				"contents": "read",
+				"members":  "read",
+				"metadata": "read",
+			},
+		},
+		{
+			name: "downscopes write and admin to read and drops unknown scopes",
+			granted: map[string]string{
+				"contents":       "write",
+				"members":        "write",
+				"pull_requests":  "admin",
+				"administration": "write",
+			},
+			want: map[string]string{
+				"contents":      "read",
+				"members":       "read",
+				"pull_requests": "read",
+			},
+		},
+		{
+			name: "omits members when not granted",
+			granted: map[string]string{
+				"contents": "read",
+				"issues":   "read",
+				"metadata": "read",
+			},
+			want: map[string]string{
+				"contents": "read",
+				"issues":   "read",
+				"metadata": "read",
+			},
+		},
+		{
+			name:    "non-nil empty map errors",
+			granted: map[string]string{},
+			wantErr: true,
+		},
+		{
+			name:    "disjoint permissions errors",
+			granted: map[string]string{"administration": "write"},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := scopedPermissions(tt.granted)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("scopedPermissions(%v) err = %v; wantErr = %v", tt.granted, err, tt.wantErr)
+			}
+			if !tt.wantErr && !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("scopedPermissions(%v) = %v; want %v", tt.granted, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestScopedTokenPermissionsByOrg(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		mints       int
+		mintedPerms = map[string]map[string]any{} // path -> last requested permissions
+		orgBPerms   = map[string]string{
+			"contents": "read",
+			"metadata": "read",
+		}
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/app/installations":
+			json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":      42,
+					"account": map[string]string{"login": "OrgA"},
+					"permissions": map[string]string{
+						"contents":       "read",
+						"members":        "write",
+						"pull_requests":  "read",
+						"administration": "write",
+					},
+				},
+				{
+					"id":          99,
+					"account":     map[string]string{"login": "orgB"},
+					"permissions": orgBPerms,
+				},
+			})
+		case r.Method == "GET" && r.URL.Path == "/orgs/orgb/installation":
+			json.NewEncoder(w).Encode(map[string]any{
+				"id":          99,
+				"permissions": orgBPerms,
+			})
+		case r.Method == "GET" && r.URL.Path == "/orgs/orgc/installation":
+			json.NewEncoder(w).Encode(map[string]any{
+				"id":          100,
+				"permissions": map[string]string{"administration": "read"},
+			})
+		case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/app/installations/") && strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			if body["permissions"] == nil {
+				// ghinstallation requests an unscoped token during startup verification.
+				w.WriteHeader(http.StatusCreated)
+				json.NewEncoder(w).Encode(map[string]any{
+					"token":      "inst-tok",
+					"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				})
+				return
+			}
+			perms, _ := body["permissions"].(map[string]any)
+			if len(perms) == 0 {
+				t.Errorf("POST %s sent empty permissions map", r.URL.Path)
+				http.Error(w, "empty permissions", 422)
+				return
+			}
+			mints++
+			mintedPerms[r.URL.Path] = perms
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]any{
+				"token":      fmt.Sprintf("tok-%d", mints),
+				"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 404)
+		}
+	}))
+	defer ts.Close()
+
+	appsTr := ghinstallation.NewAppsTransportFromPrivateKey(http.DefaultTransport, 1, key)
+	appsTr.BaseURL = ts.URL
+	mt := &multiOrgTransport{
+		appsTr:  appsTr,
+		apiBase: ts.URL,
+		orgTr:   make(map[string]*ghinstallation.Transport),
+		orgInst: make(map[string]orgInstall),
+		scoped:  make(map[string]*scopedTok),
+		repos:   make(map[string]*installRepos),
+	}
+	ctx := context.Background()
+
+	n, err := mt.discoverAllInstallations(ctx)
+	if err != nil {
+		t.Fatalf("discoverAllInstallations: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("discovered %d installations; want 2", n)
+	}
+
+	// orgA has members: write, which must be downscoped to members: read.
+	if tok, err := mt.scopedToken(ctx, "orga", nil); err != nil || tok != "tok-1" {
+		t.Fatalf("orga token = %q, %v; want tok-1", tok, err)
+	}
+	wantOrgA := map[string]any{"contents": "read", "members": "read", "pull_requests": "read"}
+	if got := mintedPerms["/app/installations/42/access_tokens"]; !reflect.DeepEqual(got, wantOrgA) {
+		t.Errorf("orga permissions = %v; want %v", got, wantOrgA)
+	}
+
+	// orgB lacks members, so its token must omit members and still succeed.
+	if tok, err := mt.scopedToken(ctx, "orgb", nil); err != nil || tok != "tok-2" {
+		t.Fatalf("orgb token = %q, %v; want tok-2", tok, err)
+	}
+	wantOrgB := map[string]any{"contents": "read", "metadata": "read"}
+	if got := mintedPerms["/app/installations/99/access_tokens"]; !reflect.DeepEqual(got, wantOrgB) {
+		t.Errorf("orgb permissions = %v; want %v", got, wantOrgB)
+	}
+
+	// orgC has no overlapping permissions and must fail without sending a token request.
+	if tok, err := mt.scopedToken(ctx, "orgc", nil); err == nil {
+		t.Errorf("orgc token = %q; want error", tok)
+	}
+	if _, called := mintedPerms["/app/installations/100/access_tokens"]; called {
+		t.Errorf("orgc unexpectedly called access_tokens")
+	}
+
+	// Direct calls to mintScopedToken with empty permissions must also fail before HTTP.
+	if _, _, err := mt.mintScopedToken(ctx, 42, map[string]string{}, nil); err == nil {
+		t.Errorf("mintScopedToken with empty perms succeeded; want error")
+	}
+
+	// Simulate orgB later accepting members: read and the installation cache expiring.
+	mu.Lock()
+	orgBPerms = map[string]string{
+		"contents": "read",
+		"members":  "read",
+		"metadata": "read",
+	}
+	mu.Unlock()
+	mt.mu.Lock()
+	inst := mt.orgInst["orgb"]
+	inst.fetched = time.Now().Add(-installationReposTTL - time.Minute)
+	mt.orgInst["orgb"] = inst
+	mt.mu.Unlock()
+
+	if tok, err := mt.scopedToken(ctx, "orgb", nil); err != nil || tok != "tok-3" {
+		t.Fatalf("refreshed orgb token = %q, %v; want tok-3", tok, err)
+	}
+	wantOrgBRefreshed := map[string]any{"contents": "read", "members": "read", "metadata": "read"}
+	if got := mintedPerms["/app/installations/99/access_tokens"]; !reflect.DeepEqual(got, wantOrgBRefreshed) {
+		t.Errorf("refreshed orgb permissions = %v; want %v", got, wantOrgBRefreshed)
 	}
 }

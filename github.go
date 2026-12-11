@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,15 +56,22 @@ func GitHubAppTransport(ctx context.Context, setecURL string, setecDo func(*http
 	}
 
 	mt := &multiOrgTransport{
-		base:   http.DefaultTransport,
-		appsTr: appsTr,
-		orgTr:  make(map[string]*ghinstallation.Transport),
-		orgID:  make(map[string]int64),
-		scoped: make(map[string]*scopedTok),
-		repos:  make(map[string]*installRepos),
+		base:    http.DefaultTransport,
+		appsTr:  appsTr,
+		orgTr:   make(map[string]*ghinstallation.Transport),
+		orgInst: make(map[string]orgInstall),
+		scoped:  make(map[string]*scopedTok),
+		repos:   make(map[string]*installRepos),
 	}
 
 	return mt, nil
+}
+
+// orgInstall caches a GitHub App installation's ID and granted permissions.
+type orgInstall struct {
+	id      int64
+	perms   map[string]string // granted permissions from GitHub, e.g. {"contents": "read"}
+	fetched time.Time
 }
 
 // multiOrgTransport is an http.RoundTripper that routes GitHub API
@@ -75,11 +83,11 @@ type multiOrgTransport struct {
 	appsTr  *ghinstallation.AppsTransport
 	apiBase string // optional; GitHub API base URL for minting scoped tokens (default "https://api.github.com")
 
-	mu     sync.RWMutex
-	orgTr  map[string]*ghinstallation.Transport // lowercase org -> transport
-	orgID  map[string]int64                     // lowercase org -> installation ID
-	scoped map[string]*scopedTok                // scopedKey -> read-only scoped token
-	repos  map[string]*installRepos             // lowercase org -> repos accessible to its installation
+	mu      sync.RWMutex
+	orgTr   map[string]*ghinstallation.Transport // lowercase org -> transport
+	orgInst map[string]orgInstall                // lowercase org -> installation ID and granted permissions
+	scoped  map[string]*scopedTok                // scopedKey -> read-only scoped token
+	repos   map[string]*installRepos             // lowercase org -> repos accessible to its installation
 }
 
 func (t *multiOrgTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -125,15 +133,15 @@ func (t *multiOrgTransport) transportForOrg(ctx context.Context, org string) (*g
 		return itr, nil
 	}
 
-	// Cache miss — discover the installation for this org.
-	installID, err := t.findInstallationForOrg(ctx, org)
+	// On cache miss, discover the installation for this org.
+	inst, err := t.findInstallationForOrg(ctx, org)
 	if err != nil {
 		return nil, err
 	}
-	itr = ghinstallation.NewFromAppsTransport(t.appsTr, installID)
+	itr = ghinstallation.NewFromAppsTransport(t.appsTr, inst.id)
 	t.mu.Lock()
-	t.orgID[org] = installID
-	// Only set if we didn't lose the race
+	t.orgInst[org] = inst
+	// Only store the new transport if we did not lose the race.
 	if existing, ok := t.orgTr[org]; !ok {
 		t.orgTr[org] = itr
 	} else {
@@ -143,41 +151,69 @@ func (t *multiOrgTransport) transportForOrg(ctx context.Context, org string) (*g
 	return itr, nil
 }
 
-// installationIDForOrg returns the GitHub App installation ID for the
-// given lowercase org, discovering it via the GitHub API on cache miss.
-func (t *multiOrgTransport) installationIDForOrg(ctx context.Context, org string) (int64, error) {
+// installationForOrg returns the GitHub App installation info for the
+// given lowercase org. It discovers the installation via the GitHub API
+// on cache miss or after installationReposTTL so newly accepted
+// permissions take effect without a restart.
+func (t *multiOrgTransport) installationForOrg(ctx context.Context, org string) (orgInstall, error) {
 	t.mu.RLock()
-	id, ok := t.orgID[org]
+	inst, ok := t.orgInst[org]
 	t.mu.RUnlock()
-	if ok {
-		return id, nil
+	if ok && (inst.fetched.IsZero() || time.Since(inst.fetched) < installationReposTTL) {
+		return inst, nil
 	}
-	id, err := t.findInstallationForOrg(ctx, org)
+	fresh, err := t.findInstallationForOrg(ctx, org)
 	if err != nil {
-		return 0, err
+		if ok {
+			log.Printf("ghapi: refreshing installation for %s failed (using cached): %v", org, err)
+			return inst, nil
+		}
+		return orgInstall{}, err
 	}
 	t.mu.Lock()
-	t.orgID[org] = id
+	t.orgInst[org] = fresh
 	t.mu.Unlock()
-	return id, nil
+	return fresh, nil
 }
 
 // apiReadPermissions are the read-only permissions requested for
 // downscoped installation tokens used by the GitHub API proxy. They
 // cover what a read-only collaborator can see on the website: code,
-// Actions runs and logs, checks, commit statuses, issues, and pull
-// requests (including comments and reviews).
+// Actions runs and logs, checks, commit statuses, issues, pull
+// requests (including comments and reviews), and org teams/members.
 //
-// The GitHub App itself must have been granted at least these
-// permissions, or token creation fails.
+// Each org's token requests the intersection of apiReadPermissions and
+// the permissions granted to that org's GitHub App installation, so
+// adding a permission here does not break orgs whose admins have not
+// accepted it yet.
 var apiReadPermissions = map[string]string{
 	"actions":       "read",
 	"checks":        "read",
 	"contents":      "read",
 	"issues":        "read",
+	"members":       "read",
 	"metadata":      "read",
 	"pull_requests": "read",
 	"statuses":      "read",
+}
+
+// scopedPermissions returns the intersection of apiReadPermissions and
+// the permissions granted to an installation. Any non-empty granted
+// level (such as "write" or "admin") is downscoped to "read". If
+// granted is nil, all of apiReadPermissions are requested. It returns
+// an error if the intersection is empty, because GitHub treats an empty
+// permissions object as requesting all installation permissions.
+func scopedPermissions(granted map[string]string) (map[string]string, error) {
+	perms := make(map[string]string, len(apiReadPermissions))
+	for k, want := range apiReadPermissions {
+		if granted == nil || granted[k] != "" {
+			perms[k] = want
+		}
+	}
+	if len(perms) == 0 {
+		return nil, errors.New("GitHub App installation has none of the required read permissions")
+	}
+	return perms, nil
 }
 
 // scopedTokenRefreshWindow is how long before expiry a cached scoped
@@ -189,15 +225,18 @@ type scopedTok struct {
 	mu      sync.Mutex // held while minting, so each key mints at most once at a time
 	token   string
 	expires time.Time
+	perms   map[string]string // permissions the cached token was minted with
 }
 
 // scopedToken returns a GitHub App installation token for the given
-// lowercase org that has only read-only permissions (see
-// apiReadPermissions) and, if repos is non-empty, can only access the
-// named repos (bare repo names without the org prefix).
+// lowercase org that has only read-only permissions (the intersection
+// of apiReadPermissions and the installation's granted permissions)
+// and, if repos is non-empty, can only access the named repos (bare
+// repo names without the org prefix).
 //
 // Tokens are cached per distinct (installation, repo set) pair until
-// shortly before they expire.
+// shortly before they expire or the installation's granted permissions
+// change.
 //
 // It mints tokens with the GitHub API directly rather than via
 // ghinstallation's InstallationTokenOptions, as that field's type
@@ -205,9 +244,13 @@ type scopedTok struct {
 // selected by the main module uses, which this package can't control
 // when built as a dependency.
 func (t *multiOrgTransport) scopedToken(ctx context.Context, org string, repos []string) (string, error) {
-	installID, err := t.installationIDForOrg(ctx, org)
+	inst, err := t.installationForOrg(ctx, org)
 	if err != nil {
 		return "", err
+	}
+	perms, err := scopedPermissions(inst.perms)
+	if err != nil {
+		return "", fmt.Errorf("scoped permissions for org %q: %w", org, err)
 	}
 	repos = normalizeRepoNames(repos)
 	var dropped []string
@@ -233,7 +276,7 @@ func (t *multiOrgTransport) scopedToken(ctx context.Context, org string, repos [
 		}
 		repos = kept
 	}
-	key := scopedKey(installID, repos)
+	key := scopedKey(inst.id, repos)
 
 	t.mu.Lock()
 	st, ok := t.scoped[key]
@@ -245,17 +288,17 @@ func (t *multiOrgTransport) scopedToken(ctx context.Context, org string, repos [
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.token != "" && time.Until(st.expires) > scopedTokenRefreshWindow {
+	if st.token != "" && time.Until(st.expires) > scopedTokenRefreshWindow && maps.Equal(st.perms, perms) {
 		return st.token, nil
 	}
 	if len(dropped) > 0 {
 		log.Printf("ghapi: scoped token for %s omits granted repos not accessible to the GitHub App installation: %v", org, dropped)
 	}
-	tok, expires, err := t.mintScopedToken(ctx, installID, repos)
+	tok, expires, err := t.mintScopedToken(ctx, inst.id, perms, repos)
 	if err != nil {
 		return "", err
 	}
-	st.token, st.expires = tok, expires
+	st.token, st.expires, st.perms = tok, expires, perms
 	return tok, nil
 }
 
@@ -327,12 +370,16 @@ func (t *multiOrgTransport) installationRepos(ctx context.Context, org string) (
 }
 
 // mintScopedToken creates a new read-only installation token for
-// installID, restricted to repos if non-empty, using the App JWT.
-func (t *multiOrgTransport) mintScopedToken(ctx context.Context, installID int64, repos []string) (token string, expires time.Time, err error) {
+// installID with the given non-empty perms, restricted to repos if
+// non-empty, using the App JWT.
+func (t *multiOrgTransport) mintScopedToken(ctx context.Context, installID int64, perms map[string]string, repos []string) (token string, expires time.Time, err error) {
+	if len(perms) == 0 {
+		return "", time.Time{}, errors.New("refusing to mint scoped token with empty permissions")
+	}
 	body, err := json.Marshal(struct {
 		Repositories []string          `json:"repositories,omitempty"`
 		Permissions  map[string]string `json:"permissions"`
-	}{repos, apiReadPermissions})
+	}{repos, perms})
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -387,42 +434,52 @@ func scopedKey(installID int64, repos []string) string {
 }
 
 // findInstallationForOrg calls GET /orgs/{org}/installation using the
-// App JWT to discover the installation ID for the given org.
-func (t *multiOrgTransport) findInstallationForOrg(ctx context.Context, org string) (int64, error) {
-	url := fmt.Sprintf("https://api.github.com/orgs/%s/installation", org)
+// App JWT to discover the installation ID and granted permissions for
+// the given org.
+func (t *multiOrgTransport) findInstallationForOrg(ctx context.Context, org string) (orgInstall, error) {
+	apiBase := cmp.Or(t.apiBase, "https://api.github.com")
+	url := fmt.Sprintf("%s/orgs/%s/installation", apiBase, org)
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return 0, err
+		return orgInstall{}, err
 	}
+	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := t.appsTr.RoundTrip(req)
 	if err != nil {
-		return 0, fmt.Errorf("GitHub API request: %w", err)
+		return orgInstall{}, fmt.Errorf("GitHub API request: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return 0, fmt.Errorf("GitHub App not installed on org %q (HTTP %d)", org, resp.StatusCode)
+		return orgInstall{}, fmt.Errorf("GitHub App not installed on org %q (HTTP %d)", org, resp.StatusCode)
 	}
 	var result struct {
-		ID int64 `json:"id"`
+		ID          int64             `json:"id"`
+		Permissions map[string]string `json:"permissions"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return 0, fmt.Errorf("decoding installation response: %w", err)
+		return orgInstall{}, fmt.Errorf("decoding installation response: %w", err)
 	}
 	if result.ID == 0 {
-		return 0, fmt.Errorf("no installation ID returned for org %q", org)
+		return orgInstall{}, fmt.Errorf("no installation ID returned for org %q", org)
 	}
-	return result.ID, nil
+	return orgInstall{
+		id:      result.ID,
+		perms:   result.Permissions,
+		fetched: time.Now(),
+	}, nil
 }
 
 // discoverAllInstallations calls GET /app/installations to enumerate
 // all installations of the GitHub App and pre-populates the org cache.
 // It returns the number of installations found.
 func (t *multiOrgTransport) discoverAllInstallations(ctx context.Context) (int, error) {
-	url := "https://api.github.com/app/installations?per_page=100"
+	apiBase := cmp.Or(t.apiBase, "https://api.github.com")
+	url := apiBase + "/app/installations?per_page=100"
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return 0, err
 	}
+	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := t.appsTr.RoundTrip(req)
 	if err != nil {
 		return 0, fmt.Errorf("listing installations: %w", err)
@@ -437,6 +494,7 @@ func (t *multiOrgTransport) discoverAllInstallations(ctx context.Context) (int, 
 		Account struct {
 			Login string `json:"login"`
 		} `json:"account"`
+		Permissions map[string]string `json:"permissions"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&installations); err != nil {
 		return 0, fmt.Errorf("decoding installations: %w", err)
@@ -460,7 +518,11 @@ func (t *multiOrgTransport) discoverAllInstallations(ctx context.Context) (int, 
 
 		t.mu.Lock()
 		t.orgTr[org] = itr
-		t.orgID[org] = inst.ID
+		t.orgInst[org] = orgInstall{
+			id:      inst.ID,
+			perms:   inst.Permissions,
+			fetched: time.Now(),
+		}
 		t.mu.Unlock()
 	}
 	return len(installations), nil

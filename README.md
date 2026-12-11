@@ -80,8 +80,9 @@ out DNS rebinding attacks. API requests to port 80 are rejected.
 Safety is layered:
 
 * Each upstream request uses a GitHub App installation token downscoped to
-  read-only permissions (`actions`, `checks`, `contents`, `issues`,
-  `metadata`, `pull_requests`, `statuses`) and to the requested repo (REST)
+  read-only permissions (`actions`, `checks`, `contents`, `issues`, `members`,
+  `metadata`, `pull_requests`, `statuses`, intersected with the permissions
+  granted to that org's installation) and to the requested repo (REST)
   or the caller's granted repos in one org (search and GraphQL). This is the
   primary boundary; the checks below just fail fast with clearer errors.
 * REST: only `GET` and `HEAD` under `/api/v3/repos/{owner}/{repo}/`, which
@@ -102,8 +103,8 @@ Safety is layered:
 * `https://api.github.com/` URLs in JSON bodies and `Link` headers are
   rewritten to point back at the proxy, so pagination works.
 
-The GitHub App must have been granted the read permissions above, and each
-org installation must accept them.
+The GitHub App must have been granted the read permissions above; each org
+installation receives whichever of them it has accepted.
 
 ### Clients
 
