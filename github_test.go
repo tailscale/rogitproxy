@@ -42,6 +42,70 @@ func TestOrgFromPath(t *testing.T) {
 	}
 }
 
+// roundTripperFunc adapts a function to http.RoundTripper.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestRoundTripChecksHost(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stand-in for the GitHub API, so the transport never reaches the network.
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]string{"token": "tok"})
+	}))
+	t.Cleanup(api.Close)
+	appsTr := ghinstallation.NewAppsTransportFromPrivateKey(http.DefaultTransport, 1, key)
+	appsTr.BaseURL = api.URL
+	mt := &multiOrgTransport{
+		base:    http.DefaultTransport,
+		appsTr:  appsTr,
+		orgTr:   map[string]*ghinstallation.Transport{"tailscale": ghinstallation.NewFromAppsTransport(appsTr, 42)},
+		orgInst: make(map[string]orgInstall),
+		scoped:  make(map[string]*scopedTok),
+		repos:   make(map[string]*installRepos),
+	}
+
+	tests := []struct {
+		name string
+		url  string
+		ok   bool
+	}{
+		{"github", "https://github.com/tailscale/corp.git/info/refs", true},
+		{"github case", "https://GitHub.com/tailscale/corp.git/info/refs", true},
+		{"github with port", "https://github.com:443/tailscale/corp.git/info/refs", false},
+		{"lookalike host", "https://github.com.evil.example/tailscale/corp/info/refs", false},
+		{"other host", "https://github.com@evil.example/tailscale/corp/info/refs?service=git-upload-pack", false},
+		{"http", "http://github.com/tailscale/corp/info/refs", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var called bool
+			var gotAuth string
+			mt.base = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				called = true
+				gotAuth = req.Header.Get("Authorization")
+				return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+			})
+			req, err := http.NewRequest(http.MethodGet, tt.url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = mt.RoundTrip(req)
+			if tt.ok {
+				if err != nil || !called || gotAuth != "Basic eC1hY2Nlc3MtdG9rZW46dG9r" {
+					t.Errorf("RoundTrip(%s) err = %v, called = %v, auth = %q; want token sent", tt.url, err, called, gotAuth)
+				}
+			} else if err == nil || called {
+				t.Errorf("RoundTrip(%s) err = %v, called = %v; want refusal", tt.url, err, called)
+			}
+		})
+	}
+}
+
 func TestScopedToken(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

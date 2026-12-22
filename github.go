@@ -91,6 +91,11 @@ type multiOrgTransport struct {
 }
 
 func (t *multiOrgTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Only attach installation token credentials to the git backend host,
+	// never a redirected or attacker-controlled host.
+	if req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, "github.com") {
+		return nil, fmt.Errorf("refusing to send GitHub App credentials to %s://%s", req.URL.Scheme, req.URL.Host)
+	}
 	org := orgFromPath(req.URL.Path)
 	if org == "" {
 		return nil, fmt.Errorf("cannot determine org from request path %q", req.URL.Path)
