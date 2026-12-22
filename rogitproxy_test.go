@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/tailcfg"
@@ -420,6 +421,132 @@ func TestSSHRejectPush(t *testing.T) {
 		t.Errorf("expected read-only ERR, got: %q", resp)
 	}
 	t.Logf("ssh push rejection: %s", resp)
+}
+
+// gitRequest sends a raw git protocol v2 request for cmd and path to addr,
+// returning the proxy's first response packet.
+func gitRequest(t *testing.T, addr, cmd, path string) string {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	req := cmd + " " + path + "\x00host=test\x00\x00version=2\x00"
+	if _, err := fmt.Fprintf(conn, "%04x%s", len(req)+4, req); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 1024)
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(buf[:n])
+}
+
+func TestRejectInvalidRepoPath(t *testing.T) {
+	// Paths that could inject shell commands into the SSH backend or
+	// redirect the HTTPS backend request to another host.
+	badPaths := []string{
+		"no-leading-slash/repo.git",
+		"/test/repo.git;id",
+		"/test/repo.git && id",
+		"/test/repo.git`id`",
+		"/test/repo.git\nid",
+		"/test/repo.git'",
+		"/test/repo.git\"",
+		"@evil.example/test/repo.git#",
+		"/test/repo.git?x",
+		"/test/repo.git#x",
+		"/test/../other/repo.git",
+		"/test/./other/repo.git",
+		"//evil.example/test/repo.git",
+		"/@evil.example/test/repo.git",
+		"/test/repo.git/extra",
+		"/test/repo.git/",
+		"/test/%2e%2e/repo.git",
+		"/test/repo.git\\",
+	}
+	for _, backend := range []struct{ name, addr string }{
+		{"https", startLocalTestProxy(t)},
+		{"ssh", startLocalSSHTestProxy(t)},
+	} {
+		for _, path := range badPaths {
+			t.Run(backend.name+" "+path, func(t *testing.T) {
+				resp := gitRequest(t, backend.addr, "git-upload-pack", path)
+				if !strings.Contains(resp, "ERR invalid repository path") {
+					t.Errorf("path %q: got %q, want invalid repository path ERR", path, resp)
+				}
+			})
+		}
+	}
+
+	t.Run("valid path", func(t *testing.T) {
+		resp := gitRequest(t, startLocalTestProxy(t), "git-upload-pack", "/test/repo.git")
+		if strings.Contains(resp, "ERR") {
+			t.Errorf("valid path rejected: %q", resp)
+		}
+	})
+}
+
+func TestValidRepoPath(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		ok   bool
+	}{
+		{"plain", "/org/repo.git", true},
+		{"dashes and dots", "/org-name/repo.v2.git", true},
+		{"no leading slash", "org/repo.git", false},
+		{"dot dot", "/org/../repo.git", false},
+		{"dot segment", "/org/./repo.git", false},
+		{"double slash", "//evil.example/org/repo.git", false},
+		{"leading at", "/@evil.example/org/repo.git", false},
+		{"trailing slash", "/org/repo.git/", false},
+		{"three segments", "/org/repo/extra.git", false},
+		{"userinfo host", "@evil.example/org/repo#", false},
+		{"query", "/org/repo.git?x", false},
+		{"fragment", "/org/repo.git#x", false},
+		{"space", "/org/repo.git id", false},
+		{"newline", "/org/repo.git\nid", false},
+		{"semicolon", "/org/repo.git;id", false},
+		{"command substitution", "/org/$(id)", false},
+		{"backticks", "/org/`id`", false},
+		{"single quote", "/org/'", false},
+		{"double quote", "/org/\"", false},
+		{"backslash", "/org/repo.git\\", false},
+		{"percent encoding", "/org/%2e%2e/repo.git", false},
+		{"glob", "/org/*", false},
+		{"control character", "/org/repo.git\x00", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validRepoPath(tt.path)
+			if tt.ok && err != nil {
+				t.Errorf("validRepoPath(%q) = %v; want ok", tt.path, err)
+			} else if !tt.ok && err == nil {
+				t.Errorf("validRepoPath(%q) = nil; want error", tt.path)
+			}
+		})
+	}
+}
+
+func TestShQuote(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"/org/repo.git", "'/org/repo.git'"},
+		{"/o'b/repo.git", "'/o'\\''b/repo.git'"},
+	}
+	for _, tt := range tests {
+		if got := shQuote(tt.in); got != tt.want {
+			t.Errorf("shQuote(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
 }
 
 // makeWho returns a WhoIsResponse with the given rogitproxy grants.

@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -340,6 +341,13 @@ func (p *GitProxy) handleConn(conn net.Conn) {
 		return
 	}
 
+	if err := validRepoPath(repoPath); err != nil {
+		counterNumDenied.Add(1)
+		sendError(conn, "invalid repository path")
+		p.logf("gitproxy: denied %q by %s: %v", repoPath, conn.RemoteAddr(), err)
+		return
+	}
+
 	counterNumRequests.Add(1)
 
 	who := p.whoIs(conn)
@@ -452,6 +460,26 @@ func grantedRepos(who *apitype.WhoIsResponse, access AccessType) []string {
 	return repos
 }
 
+// validRepoPath returns an error unless path is a repository path of the form
+// "/owner/repo.git", with only characters valid in GitHub owner and repo
+// names. The path is concatenated onto the backend URL, so anything else
+// could change the URL's authority or target another repository.
+func validRepoPath(path string) error {
+	if !strings.HasPrefix(path, "/") {
+		return errors.New("must start with /")
+	}
+	seg := strings.Split(path[1:], "/")
+	if len(seg) != 2 || seg[0] == "" || seg[1] == "" {
+		return errors.New("must be /owner/repo")
+	}
+	for _, s := range seg {
+		if strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != "" {
+			return fmt.Errorf("invalid character in %q", s)
+		}
+	}
+	return nil
+}
+
 // handleSSH proxies via SSH. Since SSH runs git-upload-pack on the remote,
 // the wire protocol is identical to git:// — we just pipe the bidirectional
 // stream. No capability stripping or shallow workarounds needed.
@@ -473,7 +501,7 @@ func (p *GitProxy) handleSSH(ctx context.Context, conn net.Conn, br *bufio.Reade
 	if user := u.User.Username(); user != "" {
 		userHost = user + "@" + userHost
 	}
-	args = append(args, userHost, "git-upload-pack", remotePath)
+	args = append(args, userHost, "git-upload-pack", shQuote(remotePath))
 
 	sshCmd := exec.CommandContext(ctx, "ssh", args...)
 	sshCmd.Stdin = br
@@ -494,6 +522,11 @@ func (p *GitProxy) handleSSH(ctx context.Context, conn net.Conn, br *bufio.Reade
 			p.logf("gitproxy: ssh git-upload-pack: %v", err)
 		}
 	}
+}
+
+// shQuote quotes s so a POSIX shell parses it as a single literal word.
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 // handleHTTPSv2 proxies git protocol v2 over HTTPS. Each client command
